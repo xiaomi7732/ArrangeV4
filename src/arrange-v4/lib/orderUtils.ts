@@ -412,6 +412,22 @@ function planOrderWithinBudget(
     assign(retainedAnchors, true, true);
 }
 
+export function planDragOrder(
+  items: TodoItemWithId[],
+  field: OrderField,
+  fallbackCompare: (a: TodoItemWithId, b: TodoItemWithId) => number,
+  activeId: string,
+): ReturnType<typeof planOrder> {
+  const protectedPeers = new Map(items.filter(item => item.id !== activeId && item.dataNative)
+    .map(item => [item.id, item]));
+  const planned = planOrder(items.map(item => protectedPeers.has(item.id)
+    ? { ...item, dataUnmanaged: true } : item), field, fallbackCompare);
+  return planned && {
+    items: planned.items.map(item => protectedPeers.get(item.id) ?? item),
+    changed: planned.changed,
+  };
+}
+
 export function matrixOrderUpdates(
   item: TodoItemWithId,
   updates: Partial<TodoItem>,

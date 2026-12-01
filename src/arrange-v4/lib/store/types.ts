@@ -125,6 +125,8 @@ export type AuthInteraction = 'allow-interactive' | 'silent-only';
 export interface StoreOperationOptions {
   /** Peer-only maintenance must not take ownership of native calendar events. */
   preserveNativeEvents?: boolean;
+  /** Explicitly dragged native item; all other native events remain protected. */
+  nativeEventItemId?: string;
   /**
    * Whether token acquisition may fall back to an interactive flow.
    * Defaults to `allow-interactive` for user-initiated operations.

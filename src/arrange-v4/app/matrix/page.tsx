@@ -28,7 +28,7 @@ import {
   matrixOrderUpdates,
   moveBetweenContainers,
   nextOrder,
-  planOrder,
+  planDragOrder,
   reorderVisibleItems,
   replaceItems,
   sortByPersistedOrder,
@@ -783,11 +783,12 @@ function MatrixPageContent() {
     });
   };
 
-  const persistUpdates = async (updates: Map<string, Partial<TodoItem>>) => {
+  const persistUpdates = async (updates: Map<string, Partial<TodoItem>>, activeId: string) => {
     if (!bookId) throw new Error('No book selected');
     const persistedItems = await store.updateItems(
       bookId,
       Array.from(updates, ([itemId, fields]) => ({ itemId, updates: fields })),
+      { preserveNativeEvents: true, nativeEventItemId: activeId },
     );
     if (bookIdRef.current === bookId) mergePersistedSources(persistedItems);
   };
@@ -856,7 +857,7 @@ function MatrixPageContent() {
       const targetId = visibleIds.has(overId) ? overId : visibleItems.at(-1)?.id;
       if (!targetId) return;
       const reordered = reorderVisibleItems(sourceItems, visibleIds, activeId, targetId);
-      const normalized = planOrder(reordered, 'matrixOrder', compareMatrixLegacy);
+      const normalized = planDragOrder(reordered, 'matrixOrder', compareMatrixLegacy, activeId);
       if (!normalized) {
         setError('That order would require changing a protected item.');
         return;
@@ -881,8 +882,8 @@ function MatrixPageContent() {
         ? { ...item, ...destinationFlags }
         : item
       );
-      const normalizedSource = planOrder(moved.source, 'matrixOrder', compareMatrixLegacy);
-      const normalizedDestination = planOrder(movedDestination, 'matrixOrder', compareMatrixLegacy);
+      const normalizedSource = planDragOrder(moved.source, 'matrixOrder', compareMatrixLegacy, activeId);
+      const normalizedDestination = planDragOrder(movedDestination, 'matrixOrder', compareMatrixLegacy, activeId);
       if (!normalizedSource || !normalizedDestination) {
         setError('That order would require changing a protected item.');
         return;
@@ -912,7 +913,7 @@ function MatrixPageContent() {
     beginMutation();
 
     try {
-      await persistUpdates(writableUpdates);
+      await persistUpdates(writableUpdates, activeId);
     } catch (err: unknown) {
       console.error('Error updating Matrix order:', err);
       unverifiedOrderBookRef.current = bookId;

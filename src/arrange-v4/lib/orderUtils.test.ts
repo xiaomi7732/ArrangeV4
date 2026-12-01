@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
 // Relative import: the test build does not rewrite the "@/" path alias.
-import { keepStoredOrder, matrixOrderUpdates, nextOrder, normalizeOrder, planOrder, reorderVisibleItems, sortByPersistedOrder } from './orderUtils';
+import { keepStoredOrder, matrixOrderUpdates, nextOrder, normalizeOrder, planDragOrder, planOrder, reorderVisibleItems, sortByPersistedOrder } from './orderUtils';
 import type { TodoItemWithId } from './store/types';
 import { updateItemWithOrder } from './store/updateItemWithOrder';
 
@@ -17,6 +17,29 @@ function item(id: string, extra: Partial<TodoItemWithId> = {}): TodoItemWithId {
 }
 
 const bySubject = (a: TodoItemWithId, b: TodoItemWithId) => a.subject.localeCompare(b.subject);
+
+test('drag planning protects untouched native peers without making them permanently unmanaged', () => {
+  for (const field of ['matrixOrder', 'scrumOrder'] as const) {
+    const native = item('Alpha', { dataNative: true });
+    const active = item('Bravo', { [field]: 2048 });
+    const planned = planDragOrder([active, native], field, bySubject, active.id);
+    assert.ok(planned);
+    assert.deepEqual(planned.changed.map(peer => peer.id), [active.id]);
+    assert.equal(planned.items.find(peer => peer.id === native.id), native);
+    assert.deepEqual(sortByPersistedOrder(planned.items, field, bySubject).map(peer => peer.id), [active.id, native.id]);
+  }
+});
+
+test('an intentionally dragged native item can receive a rank while its native peers stay untouched', () => {
+  for (const field of ['matrixOrder', 'scrumOrder'] as const) {
+    const active = item('Zulu', { dataNative: true });
+    const peer = item('Alpha', { dataNative: true });
+    const planned = planDragOrder([active, peer], field, bySubject, active.id);
+    assert.ok(planned);
+    assert.deepEqual(planned.changed.map(item => item.id), [active.id]);
+    assert.equal(planned.items.find(item => item.id === peer.id), peer);
+  }
+});
 
 test('places an item with no saved order without tying one that has it', () => {
   const unordered = item('u');

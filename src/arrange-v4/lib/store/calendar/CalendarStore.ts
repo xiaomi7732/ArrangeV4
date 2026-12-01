@@ -344,7 +344,7 @@ export class CalendarStore implements TodoStore {
     const orderOnly = updateKeys.length > 0 && updateKeys.every(key => key === 'matrixOrder' || key === 'scrumOrder');
     if (orderOnly && (
       parsedBody.status === 'corrupt' ||
-      (options?.preserveNativeEvents === true && parsedBody.status === 'absent') ||
+      (options?.preserveNativeEvents === true && options.nativeEventItemId !== itemId && parsedBody.status === 'absent') ||
       hasExternalBodyContent(
         extractBodyText(existingEvent.body ?? {}),
         existingEvent.body?.contentType === 'html' ? existingEvent.body.content : undefined,

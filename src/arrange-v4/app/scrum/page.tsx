@@ -28,7 +28,7 @@ import {
   keepStoredOrder,
   moveBetweenContainers,
   nextOrder,
-  planOrder,
+  planDragOrder,
   reorderVisibleItems,
   replaceItems,
   sortByPersistedOrder,
@@ -573,11 +573,12 @@ function ScrumPageContent() {
     });
   };
 
-  const persistUpdates = async (updates: Map<string, Partial<TodoItem>>) => {
+  const persistUpdates = async (updates: Map<string, Partial<TodoItem>>, activeId: string) => {
     if (!bookId) throw new Error('No book selected');
     const persistedItems = await store.updateItems(
       bookId,
       Array.from(updates, ([itemId, fields]) => ({ itemId, updates: fields })),
+      { preserveNativeEvents: true, nativeEventItemId: activeId },
     );
     if (bookIdRef.current === bookId) mergePersistedSources(persistedItems);
   };
@@ -614,7 +615,7 @@ function ScrumPageContent() {
       const targetId = visibleIds.has(overId) ? overId : visibleItems.at(-1)?.id;
       if (!targetId) return;
       const reordered = reorderVisibleItems(sourceItems, visibleIds, activeId, targetId);
-      const normalized = planOrder(reordered, 'scrumOrder', comparePriority);
+      const normalized = planDragOrder(reordered, 'scrumOrder', comparePriority, activeId);
       if (!normalized) {
         setError('That order would require changing a protected item.');
         return;
@@ -642,8 +643,8 @@ function ScrumPageContent() {
         ? { ...item, status: destinationStatus, ...timestamps }
         : item
       );
-      const normalizedSource = planOrder(moved.source, 'scrumOrder', comparePriority);
-      const normalizedDestination = planOrder(movedDestination, 'scrumOrder', comparePriority);
+      const normalizedSource = planDragOrder(moved.source, 'scrumOrder', comparePriority, activeId);
+      const normalizedDestination = planDragOrder(movedDestination, 'scrumOrder', comparePriority, activeId);
       if (!normalizedSource || !normalizedDestination) {
         setError('That order would require changing a protected item.');
         return;
@@ -673,7 +674,7 @@ function ScrumPageContent() {
     beginMutation();
 
     try {
-      await persistUpdates(writableUpdates);
+      await persistUpdates(writableUpdates, activeId);
     } catch (err: unknown) {
       console.error('Error updating Scrum order:', err);
       revertOptimisticUpdate(orderSnapshot, orderMutationVersion, bookId);
