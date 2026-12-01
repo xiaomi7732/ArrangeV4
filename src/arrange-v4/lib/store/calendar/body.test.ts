@@ -3,8 +3,10 @@ import { describe, it } from 'node:test';
 import {
   ARRANGE_DATA_END_MARKER,
   ARRANGE_DATA_START_MARKER,
+  hasExternalBodyContent,
   parseArrangeBody,
   serializeArrangeBody,
+  replaceArrangePayload,
 } from './body';
 
 interface Payload {
@@ -35,6 +37,47 @@ function roundTrip(payload: Payload) {
 const base: Payload = { status: 'new', remarks: null };
 
 describe('arrange event body codec', () => {
+  it('changes only the payload during rank maintenance, preserving arbitrary surrounding HTML', () => {
+    const decoration = '<div style="width:60px;height:20px;background:red">&nbsp;</div>';
+    const original = `<html><head><title>Outlook</title></head><body>${serializeArrangeBody(base)}${decoration}</body></html>`;
+    const updated = replaceArrangePayload(original, { ...base, matrixOrder: 4096 });
+    assert.equal(updated, original.replace(serializeArrangeBody(base), serializeArrangeBody({ ...base, matrixOrder: 4096 })));
+    assert.ok(updated.includes(decoration));
+  });
+
+  it('refuses rank maintenance when payload replacement could remove embedded markup', () => {
+    const original = serializeArrangeBody(base).replace(ARRANGE_DATA_START_MARKER, `${ARRANGE_DATA_START_MARKER}<div style="background:red">&nbsp;</div>`);
+    assert.throws(() => replaceArrangePayload(original, base), /safely replaced/);
+    assert.throws(() => replaceArrangePayload('<pre>Unknown formatting</pre>', base), /safely replaced/);
+    const encoded = serializeArrangeBody(base).replace(/=/g, '&#61;');
+    assert.throws(() => replaceArrangePayload(`${encoded}<!--${serializeArrangeBody(base)}-->`, base), /safely replaced/);
+  });
+
+  it('accepts Outlook line breaks inside a valid payload fence', () => {
+    const formatted = serializeArrangeBody(base).replace(/\n/g, '<br>');
+    assert.equal(replaceArrangePayload(formatted, { ...base, matrixOrder: 3072 }),
+      serializeArrangeBody({ ...base, matrixOrder: 3072 }));
+  });
+
+  it('protects Outlook descriptions outside valid Arrange metadata', () => {
+    const body = decodeBody(serializeArrangeBody(base));
+    assert.equal(hasExternalBodyContent(body), false);
+    assert.equal(hasExternalBodyContent(` \n${body}\n `), false);
+    assert.equal(hasExternalBodyContent(`Meeting agenda\n${body}`), true);
+    assert.equal(hasExternalBodyContent(`${body}\nMeeting agenda`), true);
+    assert.equal(hasExternalBodyContent('Meeting agenda'), true);
+    assert.equal(hasExternalBodyContent(''), false);
+    assert.equal(hasExternalBodyContent(body, `<pre>${body}</pre><img src="cid:agenda">`), true);
+    assert.equal(hasExternalBodyContent(body, `<pre>${body}</pre><!--[if gte vml 1]><v:shape><v:imagedata src="cid:agenda"/></v:shape><![endif]-->`), true);
+    assert.equal(hasExternalBodyContent(body, `<pre>${body}</pre><V:RECT fill="true"/>`), true);
+    assert.equal(hasExternalBodyContent(body, `<pre>${body}</pre><table background="cid:agenda"><tr><td>&nbsp;</td></tr></table>`), true);
+    assert.equal(hasExternalBodyContent(body, `<pre>${body}</pre><div style="background-image:url(cid:agenda)"></div>`), true);
+    assert.equal(hasExternalBodyContent(body, `<pre>${body}</pre><!--[if mso]><p>Dial-in details</p><![endif]-->`), true);
+    assert.equal(hasExternalBodyContent(body, `<pre>${body}</pre><table><tr><td bgcolor="red">&nbsp;</td><td bgcolor="green">&nbsp;</td></tr></table>`), true);
+    assert.equal(hasExternalBodyContent(body, `<html><head><style>v\\:* {behavior:url(#default#VML)}</style><!--[if gte mso 9]><xml><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1" /></o:shapelayout></xml><![endif]--></head><body><pre>${body}</pre></body></html>`), false);
+    assert.equal(hasExternalBodyContent(body, `<pre>${body}</pre>`), false);
+  });
+
   it('round-trips a payload unchanged', () => {
     const payload: Payload = {
       status: 'inProgress',

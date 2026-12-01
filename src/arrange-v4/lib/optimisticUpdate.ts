@@ -55,10 +55,10 @@ export function restoreSnapshot<T extends Identified>(
  */
 export function dropUnwritableUpdates<U>(
   updates: ReadonlyMap<string, U>,
-  items: readonly { id: string; dataUnreadable?: boolean }[],
+  items: readonly { id: string; dataUnreadable?: boolean; dataUnmanaged?: boolean }[],
 ): Map<string, U> {
   const unwritable = new Set(
-    items.filter(item => item.dataUnreadable).map(item => item.id),
+    items.filter(item => item.dataUnreadable || item.dataUnmanaged).map(item => item.id),
   );
   if (unwritable.size === 0) return new Map(updates);
   return new Map([...updates].filter(([id]) => !unwritable.has(id)));

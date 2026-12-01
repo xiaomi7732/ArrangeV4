@@ -39,7 +39,9 @@ import {
 } from './anchorHoleScan';
 import {
   parseArrangeBody,
+  hasExternalBodyContent,
   serializeArrangeBody,
+  replaceArrangePayload,
   ARRANGE_DATA_START_MARKER,
   type ArrangePayloadResult,
 } from './body';
@@ -337,8 +339,21 @@ export class CalendarStore implements TodoStore {
       matrixOrder: undefined,
       scrumOrder: undefined,
     };
+    const parsedBody = parseStoredBody(existingEvent.body ?? {});
+    const updateKeys = Object.keys(updates);
+    const orderOnly = updateKeys.length > 0 && updateKeys.every(key => key === 'matrixOrder' || key === 'scrumOrder');
+    if (orderOnly && (
+      parsedBody.status === 'corrupt' ||
+      (options?.preserveNativeEvents === true && parsedBody.status === 'absent') ||
+      hasExternalBodyContent(
+        extractBodyText(existingEvent.body ?? {}),
+        existingEvent.body?.contentType === 'html' ? existingEvent.body.content : undefined,
+      )
+    )) {
+      throw new Error('This event has no exclusively Arrange-owned body. Its order was not changed to preserve its content.');
+    }
     if (existingEvent.body?.content) {
-      const parsed = parseStoredBody(existingEvent.body);
+      const parsed = parsedBody;
       if (parsed.status === 'corrupt') {
         // Refusing the write is the whole point: merging onto defaults would
         // persist them over the user's real status, flags, checklist and
@@ -404,6 +419,7 @@ export class CalendarStore implements TodoStore {
     // sweeping is invisible to the user.
     const effectiveStatus = (merged.status || 'new') as TodoItem['status'];
     const dates = resolveItemDates({
+      preserveAnchor: orderOnly,
       storedEts: existingStored.etsDateTime,
       storedEta: existingStored.etaDateTime,
       storedAnchorStart: existingStored.anchorStartDateTime,
@@ -421,8 +437,20 @@ export class CalendarStore implements TodoStore {
     merged.anchorStartDateTime = dates.storedAnchorStart;
     merged.anchorEndDateTime = dates.storedAnchorEnd;
 
+    const bodyContent = orderOnly && parsedBody.status === 'ok' && existingEvent.body?.contentType === 'html'
+      ? replaceArrangePayload(existingEvent.body.content ?? '', merged)
+      : buildBodyHtml(merged);
+    if (orderOnly) {
+      const verified = parseStoredBody({ contentType: 'html', content: bodyContent });
+      if (verified.status !== 'ok' || JSON.stringify(verified.data) !== JSON.stringify(merged)) {
+        throw new Error('The saved HTML payload could not be verified. Its order was not changed.');
+      }
+    }
     const patch: Record<string, unknown> = {
-      body: { contentType: 'html', content: buildBodyHtml(merged) },
+      body: {
+        contentType: 'html',
+        content: bodyContent,
+      },
     };
     if (updates.subject !== undefined) patch.subject = updates.subject;
     if (updates.categories !== undefined) patch.categories = updates.categories;
@@ -433,9 +461,13 @@ export class CalendarStore implements TodoStore {
       patch.end = { dateTime: dates.anchorEnd, timeZone: 'UTC' };
     }
 
-    const updated: CalendarEvent = await client
-      .api(`/me/calendars/${calendarId}/events/${itemId}`)
-      .patch(patch);
+    const request = client.api(`/me/calendars/${calendarId}/events/${itemId}`);
+    if (orderOnly) {
+      const etag = existingEvent['@odata.etag'];
+      if (!etag) throw new Error('The event version could not be verified. Refresh before changing its order.');
+      request.header('If-Match', etag);
+    }
+    const updated: CalendarEvent = await request.patch(patch);
 
     const parsed = eventToTodoItem(updated);
     if (!parsed) throw new Error('Updated event returned no ID.');
@@ -666,6 +698,7 @@ function unwrap(bookId: string): string {
 function stripHtmlTags(html: string): string {
   const div = document.createElement('div');
   div.innerHTML = html;
+  div.querySelectorAll('head, style, script, title').forEach(node => node.remove());
   return div.textContent || div.innerText || '';
 }
 
@@ -705,6 +738,11 @@ function eventToTodoItem(event: CalendarEvent): TodoItemWithId | null {
     etaDateTime: eventEnd,
     ...(eventStart ? { windowAnchorDateTime: eventStart } : {}),
     ...(eventEnd ? { windowAnchorEndDateTime: eventEnd } : {}),
+    dataUnmanaged: hasExternalBodyContent(
+      extractBodyText(event.body ?? {}),
+      event.body?.contentType === 'html' ? event.body.content : undefined,
+    ),
+    dataNative: true,
   };
 
   if (event.body?.content) {
@@ -720,6 +758,7 @@ function eventToTodoItem(event: CalendarEvent): TodoItemWithId | null {
       item.dataUnreadable = true;
     }
     if (parsed.status === 'ok') {
+      item.dataNative = false;
       const stored = parsed.data;
       item.status = stored.status as TodoItem['status'];
       item.urgent = stored.urgent;

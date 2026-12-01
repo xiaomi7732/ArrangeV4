@@ -8,6 +8,8 @@ import {
 } from './schema';
 import { isInteractiveAuthenticationRequiredError } from '../../auth/errors';
 import type { AcquireTokenOptions } from '@/lib/auth/types';
+import { matrixOrderUpdates, sortByPersistedOrder } from '../../orderUtils';
+import type { TodoItemWithId } from '../types';
 
 interface CapturedRequest {
   url: string;
@@ -38,6 +40,7 @@ function todoSheetResponse(sheetId = 42): Response {
 
 function installFetchMock(
   handlers: Array<(request: CapturedRequest) => Response | Promise<Response>>,
+  rawRows?: unknown[][],
 ): { requests: CapturedRequest[]; restore(): void } {
   const original = globalThis.fetch;
   const requests: CapturedRequest[] = [];
@@ -46,7 +49,24 @@ function installFetchMock(
     requests.push(request);
     const handler = handlers.shift();
     if (!handler) throw new Error(`Unexpected fetch: ${request.url}`);
-    return handler(request);
+    const response = await handler(request);
+    if (new URL(request.url).searchParams.has('ranges') && !init.method && response.ok) {
+      const fixture = await response.clone().json() as { values?: unknown[][] };
+      return jsonResponse({
+        sheets: [{ data: [{ rowData: (fixture.values || []).map((row, rowIndex) => ({
+          values: row.map((formatted, column) => {
+            const raw = rawRows ? rawRows[rowIndex]?.[column] : formatted;
+            return {
+              formattedValue: formatted == null ? '' : String(formatted),
+              effectiveValue: typeof raw === 'number' ? { numberValue: raw }
+                : typeof raw === 'boolean' ? { boolValue: raw }
+                  : raw == null ? undefined : { stringValue: String(raw) },
+            };
+          }),
+        })) }] }],
+      });
+    }
+    return response;
   }) as typeof fetch;
   return {
     requests,
@@ -65,6 +85,60 @@ function createStore(acquireToken?: (options?: AcquireTokenOptions) => Promise<s
 }
 
 describe('GoogleSheetsStore', () => {
+  it('reloads completed ranks exactly without changing formatted legacy ids or ignoring cell edits', async () => {
+    const peers: TodoItemWithId[] = [
+      { id: '000123', subject: 'Alpha', status: 'new' },
+      { id: 'bravo', subject: 'Bravo', status: 'new', matrixOrder: 1000000 },
+    ];
+    const compare = (a: TodoItemWithId, b: TodoItemWithId) => a.subject.localeCompare(b.subject);
+    const patches = matrixOrderUpdates(peers[0], { status: 'finished' }, peers, compare);
+    const headers = Array.from(TODO_HEADERS);
+    const rawRows: unknown[][] = [headers, ...peers.map(peer =>
+      serializeSheetRow(headers, { ...peer, ...patches.get(peer.id) }, '', ''))];
+    rawRows[1][0] = 123;
+    const formattedRows = rawRows.map((row, rowIndex) => row.map((cell, column) =>
+      rowIndex && (headers[column] === 'matrixOrder' || headers[column] === 'scrumOrder') && typeof cell === 'number'
+        ? `rank ${cell.toExponential(2)}`
+        : cell));
+    formattedRows[1][0] = '000123';
+    const mock = installFetchMock([
+      () => jsonResponse({ values: formattedRows }),
+      () => todoSheetResponse(),
+      () => jsonResponse({ values: formattedRows }),
+    ], rawRows);
+    try {
+      const store = createStore();
+      const loaded = await store.listItems('sheet:sheet-1', { range: 'all' });
+      assert.deepEqual(sortByPersistedOrder(loaded, 'matrixOrder', compare).map(item => item.id), ['bravo', '000123']);
+      assert.equal(loaded.find(item => item.id === '000123')?.matrixOrder, patches.get('000123')!.matrixOrder);
+      assert.equal(mock.requests.length, 2);
+      const query = new URL(mock.requests[0].url).searchParams;
+      assert.equal(query.get('ranges'), 'TODOs');
+      assert.equal(query.get('fields'), 'sheets.data.rowData.values(formattedValue,effectiveValue)');
+      rawRows[1][headers.indexOf('matrixOrder')] = 10;
+      const edited = await store.listItems('sheet:sheet-1', { range: 'all' });
+      assert.equal(edited.find(item => item.id === '000123')?.matrixOrder, 10);
+    } finally {
+      mock.restore();
+    }
+  });
+
+  it('does not turn checkbox values into saved ranks', async () => {
+    const headers = Array.from(TODO_HEADERS);
+    const rows = [headers, serializeSheetRow(headers, { id: 'alpha', subject: 'Alpha' }, '', ''),
+      serializeSheetRow(headers, { id: 'bravo', subject: 'Bravo' }, '', '')];
+    rows[2][headers.indexOf('matrixOrder')] = true;
+    rows[2][headers.indexOf('scrumOrder')] = false;
+    const mock = installFetchMock([() => jsonResponse({ values: rows }), () => todoSheetResponse()]);
+    try {
+      const loaded = await createStore().listItems('sheet:sheet-1', { range: 'all' });
+      assert.equal(loaded.find(item => item.id === 'bravo')?.matrixOrder, undefined);
+      assert.equal(loaded.find(item => item.id === 'bravo')?.scrumOrder, undefined);
+    } finally {
+      mock.restore();
+    }
+  });
+
   it('retries transient Drive 403 quota responses', async () => {
     const quotaResponse = new Response(JSON.stringify({
       error: {
@@ -447,7 +521,7 @@ describe('GoogleSheetsStore', () => {
         /^https:\/\/docs\.google\.com\/spreadsheets\/d\/sheet-1\/edit#gid=731&range=A2%3AS2$/,
       );
       assert.equal(items[0].source?.label, 'Open row in Google Sheets');
-      assert.match(mock.requests[0].url, /\/values\/TODOs\?/);
+      assert.equal(new URL(mock.requests[0].url).searchParams.get('ranges'), 'TODOs');
       assert.doesNotMatch(mock.requests[0].url, /A%3AZ/);
     } finally {
       mock.restore();

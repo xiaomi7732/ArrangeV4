@@ -102,6 +102,14 @@ describe('dropUnwritableUpdates', () => {
     assert.deepEqual([...result], [['a', 1]]);
     assert.notEqual(result, updates);
   });
+
+  it('leaves externally described events out of reorder batches', () => {
+    const updates = new Map([['a', { matrixOrder: 1024 }], ['external', { matrixOrder: 2048 }]]);
+    assert.deepEqual(
+      [...dropUnwritableUpdates(updates, [{ id: 'a' }, { id: 'external', dataUnmanaged: true }]).keys()],
+      ['a'],
+    );
+  });
 });
 
 describe('partitionWritableItems', () => {

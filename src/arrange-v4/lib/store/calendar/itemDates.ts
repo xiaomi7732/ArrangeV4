@@ -42,6 +42,8 @@ export interface StoredDatesInput {
 }
 
 export interface ResolveItemDatesInput extends StoredDatesInput {
+  /** Rank-only peer repairs must not reschedule the event as a side effect. */
+  preserveAnchor?: boolean;
   /** Caller-supplied dates; `undefined` means "left alone". */
   updatedEts?: string | null;
   updatedEta?: string | null;
@@ -189,7 +191,9 @@ export function resolveItemDates(input: ResolveItemDatesInput): ResolvedItemDate
   const callerSetDates = input.updatedEts !== undefined || input.updatedEta !== undefined;
 
   let target: { start: string | null; end: string | null } | null;
-  if (isNonTerminalStatus(input.status)) {
+  if (input.preserveAnchor) {
+    target = null;
+  } else if (isNonTerminalStatus(input.status)) {
     const anchor = computeWindowAnchor(etsDateTime, etaDateTime, input.now);
     // Unusable dates (missing, invalid, or a non-positive duration) have no
     // anchor to compute; the event keeps whatever it already had rather than

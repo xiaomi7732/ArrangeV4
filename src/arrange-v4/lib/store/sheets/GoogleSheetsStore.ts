@@ -53,8 +53,13 @@ interface SpreadsheetResponse {
   }>;
 }
 
-interface ValuesResponse {
-  values?: unknown[][];
+interface GridCell {
+  formattedValue?: string;
+  effectiveValue?: { numberValue?: number; stringValue?: string; boolValue?: boolean };
+}
+
+interface GridResponse {
+  sheets?: Array<{ data?: Array<{ rowData?: Array<{ values?: GridCell[] }> }> }>;
 }
 
 interface AppendValuesResponse {
@@ -540,15 +545,26 @@ export class GoogleSheetsStore implements TodoStore {
     accessToken?: string,
     ensureSchema = false,
   ): Promise<LoadedSheet> {
-    const response = await this.request<ValuesResponse>(
-      `${SHEETS_API}/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(TODO_SHEET_NAME)}?majorDimension=ROWS`,
+    const response = await this.request<GridResponse>(
+      `${SHEETS_API}/spreadsheets/${encodeURIComponent(spreadsheetId)}?ranges=${encodeURIComponent(TODO_SHEET_NAME)}&fields=sheets.data.rowData.values(formattedValue%2CeffectiveValue)`,
       {},
       options,
       accessToken,
     );
-    const values = response.values || [];
+    const rows = response.sheets?.[0]?.data?.[0]?.rowData || [];
+    const values: unknown[][] = rows.map(row => (row.values || []).map(cell => cell?.formattedValue ?? ''));
     const originalHeaders = values[0] || [];
     const headers = normalizeHeaders(originalHeaders, values.slice(1));
+    const orderColumns = ['matrixOrder', 'scrumOrder']
+      .map(field => headers.lastIndexOf(field))
+      .filter(index => index >= 0 && index < originalHeaders.length);
+    // Ranks and formatted ids must come from the same snapshot, even during a sheet sort.
+    for (const column of orderColumns) {
+      for (let row = 1; row < values.length; row++) {
+        const effective = rows[row].values?.[column]?.effectiveValue;
+        values[row][column] = effective?.numberValue ?? effective?.stringValue ?? '';
+      }
+    }
     if (ensureSchema && headers.length > originalHeaders.length) {
       const firstMissingColumn = originalHeaders.length + 1;
       await this.writeValues(

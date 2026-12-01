@@ -28,7 +28,7 @@ import {
   keepStoredOrder,
   moveBetweenContainers,
   nextOrder,
-  normalizeOrder,
+  planOrder,
   reorderVisibleItems,
   replaceItems,
   sortByPersistedOrder,
@@ -557,19 +557,19 @@ function ScrumPageContent() {
   };
 
   const mergePersistedSources = (persistedItems: TodoItemWithId[]) => {
-    const sources = new Map<string, NonNullable<TodoItemWithId['source']>>();
+    const sources = new Map<string, Pick<TodoItemWithId, 'source' | 'dataUnmanaged' | 'dataNative'>>();
     for (const item of persistedItems) {
-      if (item.source) sources.set(item.id, item.source);
+      sources.set(item.id, { source: item.source, dataUnmanaged: item.dataUnmanaged, dataNative: item.dataNative });
     }
     if (sources.size === 0) return;
     setTodoItems(items => items.map(item => {
       const source = sources.get(item.id);
-      return source ? { ...item, source } : item;
+      return source ? { ...item, ...source } : item;
     }));
     setSelectedTodo(current => {
       if (!current) return current;
       const source = sources.get(current.id);
-      return source ? { ...current, source } : current;
+      return source ? { ...current, ...source } : current;
     });
   };
 
@@ -614,7 +614,11 @@ function ScrumPageContent() {
       const targetId = visibleIds.has(overId) ? overId : visibleItems.at(-1)?.id;
       if (!targetId) return;
       const reordered = reorderVisibleItems(sourceItems, visibleIds, activeId, targetId);
-      const normalized = normalizeOrder(reordered, 'scrumOrder');
+      const normalized = planOrder(reordered, 'scrumOrder', comparePriority);
+      if (!normalized) {
+        setError('That order would require changing a protected item.');
+        return;
+      }
       replacements = normalized.items;
       for (const item of normalized.changed) {
         updates.set(item.id, { scrumOrder: item.scrumOrder });
@@ -638,8 +642,12 @@ function ScrumPageContent() {
         ? { ...item, status: destinationStatus, ...timestamps }
         : item
       );
-      const normalizedSource = normalizeOrder(moved.source, 'scrumOrder');
-      const normalizedDestination = normalizeOrder(movedDestination, 'scrumOrder');
+      const normalizedSource = planOrder(moved.source, 'scrumOrder', comparePriority);
+      const normalizedDestination = planOrder(movedDestination, 'scrumOrder', comparePriority);
+      if (!normalizedSource || !normalizedDestination) {
+        setError('That order would require changing a protected item.');
+        return;
+      }
       replacements = [...normalizedSource.items, ...normalizedDestination.items];
       for (const item of [...normalizedSource.changed, ...normalizedDestination.changed]) {
         updates.set(item.id, { scrumOrder: item.scrumOrder });
@@ -689,12 +697,6 @@ function ScrumPageContent() {
       // resolved save, so a silent return would look like a successful write.
       throw new Error('Could not save your changes: the item or book is unavailable.');
     }
-    const operationBookId = bookId;
-    mutationVersionRef.current += 1;
-    const updateMutationVersion = mutationVersionRef.current;
-    const updateSnapshot = snapshotItems(todoItems, [selectedTodo.id]);
-    beginMutation();
-
     const persistedFields: Partial<TodoItem> = { ...updatedFields };
     const nextUrgent = updatedFields.urgent !== undefined ? updatedFields.urgent : Boolean(selectedTodo.urgent);
     const nextImportant = updatedFields.important !== undefined ? updatedFields.important : Boolean(selectedTodo.important);
@@ -722,6 +724,11 @@ function ScrumPageContent() {
       );
     }
 
+    const operationBookId = bookId;
+    mutationVersionRef.current += 1;
+    const updateMutationVersion = mutationVersionRef.current;
+    const updateSnapshot = snapshotItems(todoItems, [selectedTodo.id]);
+    beginMutation();
     setTodoItems(items =>
       items.map(item =>
         item.id === selectedTodo.id ? { ...item, ...persistedFields } : item
@@ -1082,7 +1089,7 @@ function ScrumPageContent() {
                       className={styles.laneContent}
                     >
                       {items.map(todo => (
-                        <SortableTodo key={todo.id} id={todo.id} containerId={laneId(status)} disabled={isSavingOrder || todo.dataUnreadable === true}>
+                        <SortableTodo key={todo.id} id={todo.id} containerId={laneId(status)} disabled={isSavingOrder || todo.dataUnreadable === true || todo.dataUnmanaged === true}>
                           <ScrumCard
                             todo={todo}
                             onClick={isSavingOrder ? undefined : setSelectedTodo}
