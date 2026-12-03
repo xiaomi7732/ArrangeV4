@@ -220,6 +220,23 @@ describe('resolveIncomingDates', () => {
 });
 
 describe('resolveItemDates', () => {
+  it('leaves a native Outlook event in place during a rank-only peer repair', () => {
+    const eventStart = '2026-10-07T09:00:00.000Z';
+    const eventEnd = '2026-10-07T10:00:00.000Z';
+    const dates = resolveItemDates({
+      eventStart, eventEnd, status: 'new', preserveAnchor: true, now: NOW,
+    });
+    assert.deepEqual(dates, {
+      etsDateTime: eventStart,
+      etaDateTime: eventEnd,
+      storedAnchorStart: eventStart,
+      storedAnchorEnd: eventEnd,
+    });
+    assert.equal(resolveItemDates({
+      eventStart, eventEnd, status: 'new', now: NOW,
+    }).anchorStart, '2026-10-08T09:00:00.000Z');
+  });
+
   it('anchors a stale item forward without moving its ETS/ETA', () => {
     const result = resolveItemDates({
       storedEts: '2026-08-01T09:00:00.000Z',

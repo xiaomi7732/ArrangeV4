@@ -13,6 +13,7 @@ import {
   useSensors,
 } from '@dnd-kit/core';
 import { useStore } from '@/lib/store/useStore';
+import { updateItemWithOrder } from '@/lib/store/updateItemWithOrder';
 import { TodoItem, TodoItemWithId, TodoStatus, ALL_STATUSES, STATUS_LABELS } from '@/lib/store/types';
 import type { AuthInteraction, StoreOperationOptions } from '@/lib/store/types';
 import { formatRelativeDate } from '@/lib/dateUtils';
@@ -24,9 +25,10 @@ import { summarizeHiddenByStatus } from '@/lib/search/hiddenSummary';
 import { useTaskQuery } from '@/lib/search/useTaskQuery';
 import {
   keepStoredOrder,
+  matrixOrderUpdates,
   moveBetweenContainers,
   nextOrder,
-  normalizeOrder,
+  planDragOrder,
   reorderVisibleItems,
   replaceItems,
   sortByPersistedOrder,
@@ -291,6 +293,9 @@ function MatrixPageContent() {
   // is then a guess until a fetch succeeds, because a rejected multi-item write
   // may still have partly landed.
   const unverifiedWriteRef = useRef<{ bookId: string; message: string } | null>(null);
+  // Dismissing an error hides its message, but cannot make an optimistic
+  // position safe for a later drag to persist.
+  const unverifiedOrderBookRef = useRef<string | null>(null);
   // Reads already in flight when the user dismissed the banner: their failures
   // belong to a message that has been closed, so they are not reported.
   const dismissedFetchSequenceRef = useRef(0);
@@ -513,6 +518,9 @@ function MatrixPageContent() {
         return;
       }
       setTodoItems(todos);
+      if (unverifiedOrderBookRef.current === requestedBookId) {
+        unverifiedOrderBookRef.current = null;
+      }
       if (unverifiedWriteRef.current) {
         // This read is authoritative, so the board is no longer a guess. The
         // write failure itself stays: the user still needs to know it failed.
@@ -759,29 +767,51 @@ function MatrixPageContent() {
   };
 
   const mergePersistedSources = (persistedItems: TodoItemWithId[]) => {
-    const sources = new Map<string, NonNullable<TodoItemWithId['source']>>();
+    const sources = new Map<string, Pick<TodoItemWithId, 'source' | 'dataUnmanaged' | 'dataNative'>>();
     for (const item of persistedItems) {
-      if (item.source) sources.set(item.id, item.source);
+      sources.set(item.id, { source: item.source, dataUnmanaged: item.dataUnmanaged, dataNative: item.dataNative });
     }
     if (sources.size === 0) return;
     setTodoItems(items => items.map(item => {
       const source = sources.get(item.id);
-      return source ? { ...item, source } : item;
+      return source ? { ...item, ...source } : item;
     }));
     setSelectedTodo(current => {
       if (!current) return current;
       const source = sources.get(current.id);
-      return source ? { ...current, source } : current;
+      return source ? { ...current, ...source } : current;
     });
   };
 
-  const persistUpdates = async (updates: Map<string, Partial<TodoItem>>) => {
+  const persistUpdates = async (updates: Map<string, Partial<TodoItem>>, activeId: string) => {
     if (!bookId) throw new Error('No book selected');
     const persistedItems = await store.updateItems(
       bookId,
       Array.from(updates, ([itemId, fields]) => ({ itemId, updates: fields })),
+      { preserveNativeEvents: true, nativeEventItemId: activeId },
     );
     if (bookIdRef.current === bookId) mergePersistedSources(persistedItems);
+  };
+
+  const persistItemUpdate = async (
+    operationBookId: string,
+    itemId: string,
+    fields: Partial<TodoItem>,
+    orderUpdates: Map<string, Partial<TodoItem>>,
+  ) => {
+    const result = await updateItemWithOrder(
+      store, operationBookId, itemId, fields, orderUpdates, { preserveNativeEvents: true },
+    );
+    if (bookIdRef.current !== operationBookId) return;
+    mergePersistedSources(result.items);
+    if ('repairError' in result) {
+      const message = describeFailure('The item was saved, but neighboring positions could not be saved.', result.repairError);
+      unverifiedOrderBookRef.current = operationBookId;
+      unverifiedWriteRef.current = { bookId: operationBookId, message };
+      setError(message);
+      pendingFetchRef.current = true;
+      pendingFetchPreserveErrorRef.current = true;
+    }
   };
 
   const handleDragStart = (event: DragStartEvent) => {
@@ -792,7 +822,15 @@ function MatrixPageContent() {
   const handleDragEnd = async (event: DragEndEvent) => {
     const { active, over } = event;
     setDraggedItem(null);
-    if (!over || !bookId || isSavingOrder) return;
+    // A drag normalizes peers too: never persist another write's optimistic
+    // position before it succeeds or a failed write has been reconciled.
+    if (
+      !over ||
+      !bookId ||
+      isSavingOrderRef.current ||
+      pendingMutationCountRef.current > 0 ||
+      unverifiedOrderBookRef.current === bookId
+    ) return;
 
     const activeId = String(active.id);
     const overId = String(over.id);
@@ -819,7 +857,11 @@ function MatrixPageContent() {
       const targetId = visibleIds.has(overId) ? overId : visibleItems.at(-1)?.id;
       if (!targetId) return;
       const reordered = reorderVisibleItems(sourceItems, visibleIds, activeId, targetId);
-      const normalized = normalizeOrder(reordered, 'matrixOrder');
+      const normalized = planDragOrder(reordered, 'matrixOrder', compareMatrixLegacy, activeId);
+      if (!normalized) {
+        setError('That order would require changing a protected item.');
+        return;
+      }
       replacements = normalized.items;
       for (const item of normalized.changed) {
         updates.set(item.id, { matrixOrder: item.matrixOrder });
@@ -840,8 +882,12 @@ function MatrixPageContent() {
         ? { ...item, ...destinationFlags }
         : item
       );
-      const normalizedSource = normalizeOrder(moved.source, 'matrixOrder');
-      const normalizedDestination = normalizeOrder(movedDestination, 'matrixOrder');
+      const normalizedSource = planDragOrder(moved.source, 'matrixOrder', compareMatrixLegacy, activeId);
+      const normalizedDestination = planDragOrder(movedDestination, 'matrixOrder', compareMatrixLegacy, activeId);
+      if (!normalizedSource || !normalizedDestination) {
+        setError('That order would require changing a protected item.');
+        return;
+      }
       replacements = [...normalizedSource.items, ...normalizedDestination.items];
       for (const item of [...normalizedSource.changed, ...normalizedDestination.changed]) {
         updates.set(item.id, { matrixOrder: item.matrixOrder });
@@ -867,9 +913,10 @@ function MatrixPageContent() {
     beginMutation();
 
     try {
-      await persistUpdates(writableUpdates);
+      await persistUpdates(writableUpdates, activeId);
     } catch (err: unknown) {
       console.error('Error updating Matrix order:', err);
+      unverifiedOrderBookRef.current = bookId;
       revertOptimisticUpdate(orderSnapshot, orderMutationVersion, bookId);
       const writeMessage = describeFailure('Could not save the new order.', err);
       // Held until a read proves the board: a bulk write can partly succeed
@@ -887,37 +934,55 @@ function MatrixPageContent() {
 
   const handleStatusChange = async (todo: TodoItemWithId, newStatus: TodoStatus) => {
     if (!bookId) return;
+    if (newStatus === 'finished' && (
+      pendingMutationCountRef.current > 0 ||
+      unverifiedOrderBookRef.current === bookId
+    )) {
+      setError('Wait for pending saves and refresh the board before finishing another item.');
+      return;
+    }
+    let orderUpdates: Map<string, Partial<TodoItem>>;
+    let scrumOrder: number;
+    try {
+      orderUpdates = matrixOrderUpdates(todo, { status: newStatus }, todoItems, compareMatrixLegacy);
+      scrumOrder = nextOrder(
+        todoItems.filter(item => item.id !== todo.id && (item.status || 'new') === newStatus),
+        'scrumOrder',
+      );
+    } catch (err) {
+      setError(describeFailure('Could not change the status.', err));
+      return;
+    }
     const operationBookId = bookId;
     mutationVersionRef.current += 1;
     const statusMutationVersion = mutationVersionRef.current;
-    const statusSnapshot = snapshotItems(todoItems, [todo.id]);
+    const statusSnapshot = snapshotItems(todoItems, [todo.id, ...orderUpdates.keys()]);
     beginMutation();
 
     const now = new Date().toISOString();
     const updatedTimestamps = statusTimestampUpdates(todo, newStatus, now);
-    const scrumOrder = nextOrder(
-      todoItems.filter(item => item.id !== todo.id && (item.status || 'new') === newStatus),
-      'scrumOrder',
-    );
+    const persistedFields = {
+      status: newStatus,
+      scrumOrder,
+      ...updatedTimestamps,
+      ...orderUpdates.get(todo.id),
+    };
+    orderUpdates.set(todo.id, persistedFields);
 
     setTodoItems(items =>
-      items.map(item =>
-        item.id === todo.id
-          ? { ...item, status: newStatus, scrumOrder, ...updatedTimestamps }
-          : item
-      )
+      items.map(item => orderUpdates.has(item.id)
+        ? { ...item, ...orderUpdates.get(item.id) }
+        : item)
     );
 
     try {
-      const updated = await store.updateItem(
-        operationBookId,
-        todo.id,
-        { status: newStatus, scrumOrder, ...updatedTimestamps },
-      );
-      if (bookIdRef.current === operationBookId) mergePersistedSources([updated]);
+      await persistItemUpdate(operationBookId, todo.id, persistedFields, orderUpdates);
     } catch (err: unknown) {
       console.error('Error updating TODO status:', err);
       if (bookIdRef.current !== operationBookId) return;
+      if (newStatus === 'finished') {
+        unverifiedOrderBookRef.current = operationBookId;
+      }
       revertOptimisticUpdate(statusSnapshot, statusMutationVersion, operationBookId);
       const message = describeFailure('Could not change the status.', err);
       const writeMessage = message;
@@ -938,24 +1003,19 @@ function MatrixPageContent() {
       // resolved save, so a silent return would look like a successful write.
       throw new Error('Could not save your changes: the item or book is unavailable.');
     }
-    const operationBookId = bookId;
-    mutationVersionRef.current += 1;
-    const updateMutationVersion = mutationVersionRef.current;
-    const updateSnapshot = snapshotItems(todoItems, [selectedTodo.id]);
-    beginMutation();
-
-    const persistedFields: Partial<TodoItem> = { ...updatedFields };
-    const nextUrgent = updatedFields.urgent !== undefined ? updatedFields.urgent : Boolean(selectedTodo.urgent);
-    const nextImportant = updatedFields.important !== undefined ? updatedFields.important : Boolean(selectedTodo.important);
-    if (nextUrgent !== Boolean(selectedTodo.urgent) || nextImportant !== Boolean(selectedTodo.important)) {
-      persistedFields.matrixOrder = nextOrder(
-        todoItems.filter(item =>
-          item.id !== selectedTodo.id &&
-          Boolean(item.urgent) === nextUrgent &&
-          Boolean(item.important) === nextImportant
-        ),
-        'matrixOrder',
-      );
+    const orderUpdates = matrixOrderUpdates(selectedTodo, updatedFields, todoItems, compareMatrixLegacy);
+    const changesMatrixOrder = orderUpdates.size > 0 || (
+      updatedFields.status === 'finished' && selectedTodo.status !== 'finished'
+    );
+    const persistedFields: Partial<TodoItem> = {
+      ...updatedFields,
+      ...orderUpdates.get(selectedTodo.id),
+    };
+    if (changesMatrixOrder && (
+      pendingMutationCountRef.current > 0 ||
+      unverifiedOrderBookRef.current === bookId
+    )) {
+      throw new Error('Wait for pending saves and refresh the board before changing its order.');
     }
     const nextStatus = updatedFields.status ?? selectedTodo.status ?? 'new';
     if (nextStatus !== (selectedTodo.status || 'new')) {
@@ -971,23 +1031,25 @@ function MatrixPageContent() {
       );
     }
 
-    setTodoItems(items =>
-      items.map(item =>
-        item.id === selectedTodo.id ? { ...item, ...persistedFields } : item
-      )
-    );
+    const operationBookId = bookId;
+    mutationVersionRef.current += 1;
+    const updateMutationVersion = mutationVersionRef.current;
+    const updateSnapshot = snapshotItems(todoItems, [selectedTodo.id, ...orderUpdates.keys()]);
+    beginMutation();
+    orderUpdates.set(selectedTodo.id, persistedFields);
+    setTodoItems(items => items.map(item => orderUpdates.has(item.id)
+      ? { ...item, ...orderUpdates.get(item.id) }
+      : item));
     setSelectedTodo(prev => prev ? { ...prev, ...persistedFields } : prev);
 
     try {
-      const updated = await store.updateItem(
-        operationBookId,
-        selectedTodo.id,
-        persistedFields,
-      );
-      if (bookIdRef.current === operationBookId) mergePersistedSources([updated]);
+      await persistItemUpdate(operationBookId, selectedTodo.id, persistedFields, orderUpdates);
     } catch (err: unknown) {
       console.error('Error updating TODO:', err);
       if (bookIdRef.current !== operationBookId) return;
+      if (changesMatrixOrder) {
+        unverifiedOrderBookRef.current = operationBookId;
+      }
       revertOptimisticUpdate(updateSnapshot, updateMutationVersion, operationBookId);
       // The overlay closes even though the revert restored its copy: the error
       // banner lives on the page behind it, so leaving it open would hide the
@@ -1404,7 +1466,7 @@ function MatrixPageContent() {
                           className={styles.quadrantContent}
                         >
                           {items.map((todo) => (
-                            <SortableTodo key={todo.id} id={todo.id} containerId={containerId} disabled={isSavingOrder || todo.dataUnreadable === true}>
+                            <SortableTodo key={todo.id} id={todo.id} containerId={containerId} disabled={isSavingOrder || todo.dataUnreadable === true || todo.dataUnmanaged === true}>
                               <TodoCard
                                 todo={todo}
                                 onClick={isSavingOrder ? undefined : setSelectedTodo}

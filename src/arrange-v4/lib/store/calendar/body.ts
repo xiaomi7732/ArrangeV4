@@ -13,6 +13,27 @@
 export const ARRANGE_DATA_START_MARKER = '====ArrangeDataStart====';
 export const ARRANGE_DATA_END_MARKER = '====ArrangeDataEnd====';
 
+export function hasExternalBodyContent(text: string, html?: string): boolean {
+  if (html && (
+    /<(?:img|svg|video|audio|object|iframe|hr|input|canvas|math|embed|button|table|v:[\w.-]+|o:OLEObject)\b/i.test(html) ||
+    /<[^>]+\s(?:background|poster|src|srcset)\s*=/i.test(html) ||
+    (html.match(/<style\b[^>]*>[\s\S]*?<\/style>|<[^>]+>/gi) ?? [])
+      .some(markup => /\burl\s*\(/i.test(
+        markup.replace(/\burl\s*\(\s*(['"]?)#default#VML\1\s*\)/gi, ''),
+      )) ||
+    (html.replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, '')
+      .match(/<!--\s*\[if\b[\s\S]*?<!\[endif\]\s*-->/gi) ?? [])
+      .some(block => block.replace(
+        /^<!--\s*\[if[^\]]*\]>|<!\[endif\]\s*-->$|<[^>]*>|&(?:nbsp|#160|#x[aA]0);/gi, '',
+      ).trim().length > 0)
+  )) return true;
+  const start = text.indexOf(ARRANGE_DATA_START_MARKER);
+  const end = text.lastIndexOf(ARRANGE_DATA_END_MARKER);
+  if (start < 0 || end < start) return text.trim().length > 0;
+  return text.slice(0, start).trim().length > 0 ||
+    text.slice(end + ARRANGE_DATA_END_MARKER.length).trim().length > 0;
+}
+
 /** Shared prefix of both markers — the only part we need to neutralise. */
 const MARKER_PREFIX = '====ArrangeData';
 
@@ -109,6 +130,25 @@ export function serializeArrangeBody(value: unknown): string {
     // reader never has to guess whether a space run was ours or Outlook's.
     .replace(/ {2,}/g, run => escapeAsJsonUnicode(' ').repeat(run.length));
   return `<pre>${ARRANGE_DATA_START_MARKER}\n${escapeHtml(fenced)}\n${ARRANGE_DATA_END_MARKER}</pre>`;
+}
+
+export function replaceArrangePayload(html: string, value: unknown): string {
+  const visible = html.replace(
+    /<!--[\s\S]*?-->|<(head|style|script|title)\b[^>]*>[\s\S]*?<\/\1>|<[^>]*>/gi,
+    markup => ' '.repeat(markup.length),
+  );
+  const start = visible.indexOf(ARRANGE_DATA_START_MARKER);
+  const end = visible.indexOf(ARRANGE_DATA_END_MARKER);
+  if (start < 0 || end < start ||
+      html.indexOf(ARRANGE_DATA_START_MARKER) !== start ||
+      html.indexOf(ARRANGE_DATA_END_MARKER) !== end ||
+      html.indexOf(ARRANGE_DATA_START_MARKER, start + ARRANGE_DATA_START_MARKER.length) >= 0 ||
+      html.indexOf(ARRANGE_DATA_END_MARKER, end + ARRANGE_DATA_END_MARKER.length) >= 0 ||
+      /[<>]/.test(html.slice(start, end).replace(/<br\s*\/?>/gi, ''))) {
+    throw new Error('The saved HTML payload cannot be safely replaced. Its order was not changed.');
+  }
+  return html.slice(0, start) + serializeArrangeBody(value).slice('<pre>'.length, -'</pre>'.length) +
+    html.slice(end + ARRANGE_DATA_END_MARKER.length);
 }
 
 function escapeAsJsonUnicode(ch: string): string {

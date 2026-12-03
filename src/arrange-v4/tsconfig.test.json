@@ -66,6 +66,7 @@
     "lib/store/types.ts",
     "lib/store/moveItem.ts",
     "lib/store/moveItem.test.ts",
+    "lib/store/updateItemWithOrder.ts",
     "lib/modalOverlay.ts",
     "lib/modalOverlay.test.ts",
     "lib/loadingPlaceholder.ts",

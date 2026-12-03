@@ -17,6 +17,7 @@ export interface Calendar {
 }
 
 export interface CalendarEvent {
+  '@odata.etag'?: string;
   id?: string;
   webLink?: string;
   subject?: string;
